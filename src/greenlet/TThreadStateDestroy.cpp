@@ -102,19 +102,13 @@ private:
         LockGuard cleanup_lock(*mod_globs->thread_states_to_destroy_lock);
 
         mod_globs->queue_to_destroy(state);
-        if (mod_globs->thread_states_to_destroy.size() == 1) {
-            // We added the first item to the queue. We need to schedule
-            // the cleanup.
-
-            // A size greater than 1 means that we have already added the pending call,
-            // and in fact, it may be executing now.
-            // If it is executing, our lock makes sure that it will see the item we just added
-            // to the queue on its next iteration (after we release the lock)
-            //
-            // A size of 1 means there is no pending call, OR the pending call is
-            // currently executing, has dropped the lock, and is deleting the last item
-            // from the queue; its next iteration will go ahead and delete the item we just added.
-            // And the pending call we schedule here will have no work to do.
+        if (!mod_globs->cleanup_scheduled) {
+            // Schedule at most one pending cleanup callback until the drain
+            // loop empties the queue. Scheduling another Py_AddPendingCall
+            // while PendingCallback_DestroyQueue is already running inside
+            // Py_MakePendingCalls() (e.g., while DestroyOne runs Python
+            // weakref callbacks) leaves the eval breaker set on CPython 3.11
+            // and livelocks under sys.settrace().
             int result = AddPendingCall(
                            PendingCallback_DestroyQueue,
                             nullptr);
@@ -123,6 +117,8 @@ private:
                 fprintf(stderr,
                         "greenlet: WARNING: failed in call to Py_AddPendingCall; "
                         "expect a memory leak.\n");
+            } else {
+                mod_globs->cleanup_scheduled = true;
             }
         }
     }
@@ -138,6 +134,7 @@ private:
             {
                 LockGuard cleanup_lock(*mod_globs->thread_states_to_destroy_lock);
                 if (mod_globs->thread_states_to_destroy.empty()) {
+                    mod_globs->cleanup_scheduled = false;
                     break;
                 }
                 to_destroy = mod_globs->take_next_to_destroy();
