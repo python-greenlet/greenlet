@@ -44,6 +44,10 @@ public:
     const greenlet::refs::ImmortalString str_run;
     Mutex* const thread_states_to_destroy_lock;
     greenlet::cleanup_queue_t thread_states_to_destroy;
+    // Set when AddToCleanupQueue schedules PendingCallback_DestroyQueue and cleared
+    // by PendingCallback_DestroyQueue only when it observes the queue empty under
+    // thread_states_to_destroy_lock.
+    mutable bool cleanup_scheduled;
 
     GreenletGlobals() :
         event_switch("switch"),
@@ -53,7 +57,8 @@ public:
         empty_tuple(Require(PyTuple_New(0))),
         empty_dict(Require(PyDict_New())),
         str_run("run"),
-        thread_states_to_destroy_lock(new Mutex())
+        thread_states_to_destroy_lock(new Mutex()),
+        cleanup_scheduled(false)
     {}
 
     ~GreenletGlobals()

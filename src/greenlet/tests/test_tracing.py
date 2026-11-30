@@ -1,5 +1,7 @@
+import subprocess
 import sys
 import sysconfig
+import textwrap
 import greenlet
 import unittest
 
@@ -292,6 +294,68 @@ class TestPythonTracing(TestCase):
             ('call', '__exit__'),
             ('c_call', '__exit__'),
         ])
+
+    def test_cleanup_during_pending_call_with_trace_no_livelock(self):
+        # Regression test for issue #535: a second thread exiting while
+        # PendingCallback_DestroyQueue is destroying a main greenlet must not
+        # schedule a redundant pending call that livelocks sys.settrace().
+        script = textwrap.dedent("""\
+            import sys
+            import threading
+            import time
+            import weakref
+            import greenlet
+            from greenlet._greenlet import get_pending_cleanup_count
+
+            b_ready = threading.Event()
+            release_b = threading.Event()
+            state = {}
+
+            def _in_cleanup(_ref):
+                release_b.set()
+                deadline = time.monotonic() + 10
+                while get_pending_cleanup_count() == 0 and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                state["b_queued"] = get_pending_cleanup_count() > 0
+                (lambda: None)()
+
+            def _a():
+                state["ref"] = weakref.ref(greenlet.getcurrent(), _in_cleanup)
+
+            def _b():
+                greenlet.getcurrent()
+                b_ready.set()
+                release_b.wait()
+
+            sys.settrace(lambda *args: None)
+            b = threading.Thread(target=_b)
+            b.start()
+            b_ready.wait()
+            a = threading.Thread(target=_a)
+            a.start()
+            a.join()
+            for _ in range(5000):
+                time.sleep(0.001)
+                if "b_queued" in state and get_pending_cleanup_count() == 0:
+                    break
+            b.join()
+            assert state.get("b_queued") is True, state
+            assert get_pending_cleanup_count() == 0
+            print("GREEN", state["b_queued"])
+        """)
+        result = subprocess.run(
+            [sys.executable, '-c', script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            "stdout=%r stderr=%r" % (result.stdout, result.stderr),
+        )
+        self.assertIn("GREEN True", result.stdout)
 
 
 if __name__ == '__main__':
